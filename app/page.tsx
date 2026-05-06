@@ -1,24 +1,22 @@
 "use client";
 
 import { useMemo, useState, useEffect, useCallback, useRef } from "react";
-import { getTaskUrl, getBetaTaskUrl, PROBE_RANGES } from "@/lib/problems";
+import {
+  buildAllTaskIds,
+  TOTAL_TASKS,
+  getTaskUrl,
+  getBetaTaskUrl,
+} from "@/lib/problems";
 
 type Mode = "single" | "set";
-type LoadStatus = "idle" | "loading" | "ready" | "error";
 
 interface TitleCache {
   [id: string]: string | null;
 }
 
-interface TaskListCache {
-  ids: string[];
-  fetchedAt: number;
-}
-
-const CACHE_KEY_LIST = "pith.tasklist.v2";
-const CACHE_KEY_TITLES = "pith.titles.v2";
-const CACHE_KEY_HISTORY = "pith.history.v2";
-const LIST_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 วัน
+const ALL_IDS = buildAllTaskIds();
+const CACHE_KEY_TITLES = "pith.titles.v3";
+const CACHE_KEY_HISTORY = "pith.history.v3";
 
 function shuffle<T>(arr: T[]): T[] {
   const a = [...arr];
@@ -36,48 +34,31 @@ function chunk<T>(arr: T[], n: number): T[][] {
 }
 
 export default function Home() {
-  // Task list discovery
-  const [taskIds, setTaskIds] = useState<string[]>([]);
-  const [loadStatus, setLoadStatus] = useState<LoadStatus>("idle");
-  const [loadProgress, setLoadProgress] = useState<{ done: number; total: number }>({
-    done: 0,
-    total: PROBE_RANGES.length,
-  });
-
-  // Filters
   const [searchQuery, setSearchQuery] = useState("");
   const [excludeRecent, setExcludeRecent] = useState(true);
-  const [rangeMin, setRangeMin] = useState<string>("");
-  const [rangeMax, setRangeMax] = useState<string>("");
 
-  // Mode
   const [mode, setMode] = useState<Mode>("single");
   const [setSize, setSetSize] = useState<number>(5);
 
-  // Results
   const [results, setResults] = useState<string[]>([]);
   const [rolling, setRolling] = useState(false);
   const [tickerId, setTickerId] = useState<string>("0000");
   const [history, setHistory] = useState<string[]>([]);
 
-  // Title cache
   const [titles, setTitles] = useState<TitleCache>({});
   const [loadingTitles, setLoadingTitles] = useState<Set<string>>(new Set());
   const inFlightRef = useRef<Set<string>>(new Set());
 
-  // Load saved data on mount
+  // Load saved data
   useEffect(() => {
     try {
       const savedHistory = localStorage.getItem(CACHE_KEY_HISTORY);
       if (savedHistory) setHistory(JSON.parse(savedHistory));
       const savedTitles = localStorage.getItem(CACHE_KEY_TITLES);
       if (savedTitles) setTitles(JSON.parse(savedTitles));
-    } catch {
-      /* ignore */
-    }
+    } catch {}
   }, []);
 
-  // Persist
   useEffect(() => {
     try {
       localStorage.setItem(CACHE_KEY_HISTORY, JSON.stringify(history));
@@ -90,134 +71,65 @@ export default function Home() {
     } catch {}
   }, [titles]);
 
-  // Load task list (from cache or fresh probe)
-  const loadTaskList = useCallback(async (force = false) => {
-    setLoadStatus("loading");
-    setLoadProgress({ done: 0, total: PROBE_RANGES.length });
+  // Pre-fetch all titles on mount (50 ข้อ ทำได้ในครั้งเดียว)
+  const prefetchAllTitles = useCallback(async () => {
+    const need = ALL_IDS.filter(
+      (id) => !(id in titles) && !inFlightRef.current.has(id)
+    );
+    if (need.length === 0) return;
 
-    // ลอง cache ก่อน
-    if (!force) {
-      try {
-        const cached = localStorage.getItem(CACHE_KEY_LIST);
-        if (cached) {
-          const parsed: TaskListCache = JSON.parse(cached);
-          if (Date.now() - parsed.fetchedAt < LIST_TTL_MS && parsed.ids.length > 0) {
-            setTaskIds(parsed.ids);
-            setLoadStatus("ready");
-            setLoadProgress({ done: PROBE_RANGES.length, total: PROBE_RANGES.length });
-            return;
-          }
-        }
-      } catch {}
-    }
+    need.forEach((id) => inFlightRef.current.add(id));
+    setLoadingTitles((prev) => {
+      const next = new Set(prev);
+      need.forEach((id) => next.add(id));
+      return next;
+    });
 
-    // Probe จาก API ทีละช่วง
-    const allIds: string[] = [];
-    for (let i = 0; i < PROBE_RANGES.length; i++) {
-      const [from, to] = PROBE_RANGES[i];
+    const batches = chunk(need, 25);
+    for (const batch of batches) {
       try {
-        const res = await fetch(`/api/task-list?from=${from}&to=${to}`);
-        if (res.ok) {
-          const data = await res.json();
-          if (Array.isArray(data.ids)) {
-            allIds.push(...data.ids);
+        const res = await fetch(`/api/task-meta?ids=${batch.join(",")}`);
+        if (!res.ok) throw new Error("fetch failed");
+        const data = await res.json();
+        const tasksMap = data.tasks as Record<string, { title: string | null }>;
+
+        setTitles((prev) => {
+          const next = { ...prev };
+          for (const id of batch) {
+            next[id] = tasksMap[id]?.title ?? null;
           }
-        }
+          return next;
+        });
       } catch {
-        /* skip range on error */
+        setTitles((prev) => {
+          const next = { ...prev };
+          for (const id of batch) {
+            if (!(id in next)) next[id] = null;
+          }
+          return next;
+        });
+      } finally {
+        batch.forEach((id) => inFlightRef.current.delete(id));
+        setLoadingTitles((prev) => {
+          const next = new Set(prev);
+          batch.forEach((id) => next.delete(id));
+          return next;
+        });
       }
-      setLoadProgress({ done: i + 1, total: PROBE_RANGES.length });
-      // อัปเดต UI ทันทีเมื่อแต่ละช่วงเสร็จ
-      setTaskIds([...allIds].sort());
     }
+  }, [titles]);
 
-    if (allIds.length === 0) {
-      setLoadStatus("error");
-      return;
-    }
-
-    const sorted = [...new Set(allIds)].sort();
-    setTaskIds(sorted);
-    setLoadStatus("ready");
-
-    try {
-      localStorage.setItem(
-        CACHE_KEY_LIST,
-        JSON.stringify({ ids: sorted, fetchedAt: Date.now() })
-      );
-    } catch {}
+  // โหลดชื่อโจทย์ทั้งหมดตอนเปิดเว็บครั้งแรก
+  useEffect(() => {
+    prefetchAllTitles();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
-
-  // Auto-load on mount
-  useEffect(() => {
-    loadTaskList(false);
-  }, [loadTaskList]);
-
-  // Fetch titles for given IDs (batched, deduped)
-  const fetchTitles = useCallback(
-    async (ids: string[]) => {
-      const need = ids.filter(
-        (id) => !(id in titles) && !inFlightRef.current.has(id)
-      );
-      if (need.length === 0) return;
-
-      need.forEach((id) => inFlightRef.current.add(id));
-      setLoadingTitles((prev) => {
-        const next = new Set(prev);
-        need.forEach((id) => next.add(id));
-        return next;
-      });
-
-      const batches = chunk(need, 25);
-      for (const batch of batches) {
-        try {
-          const res = await fetch(`/api/task-meta?ids=${batch.join(",")}`);
-          if (!res.ok) throw new Error("fetch failed");
-          const data = await res.json();
-          const tasksMap = data.tasks as Record<string, { title: string | null }>;
-
-          setTitles((prev) => {
-            const next = { ...prev };
-            for (const id of batch) {
-              next[id] = tasksMap[id]?.title ?? null;
-            }
-            return next;
-          });
-        } catch {
-          setTitles((prev) => {
-            const next = { ...prev };
-            for (const id of batch) {
-              if (!(id in next)) next[id] = null;
-            }
-            return next;
-          });
-        } finally {
-          batch.forEach((id) => inFlightRef.current.delete(id));
-          setLoadingTitles((prev) => {
-            const next = new Set(prev);
-            batch.forEach((id) => next.delete(id));
-            return next;
-          });
-        }
-      }
-    },
-    [titles]
-  );
-
-  useEffect(() => {
-    if (results.length > 0) fetchTitles(results);
-  }, [results, fetchTitles]);
 
   // Candidates
   const candidates = useMemo(() => {
     const recent = excludeRecent ? new Set(history.slice(0, 20)) : new Set<string>();
-    const min = rangeMin ? Number(rangeMin) : -Infinity;
-    const max = rangeMax ? Number(rangeMax) : Infinity;
-
-    return taskIds.filter((id) => {
+    return ALL_IDS.filter((id) => {
       if (recent.has(id)) return false;
-      const num = Number(id);
-      if (num < min || num > max) return false;
       if (searchQuery.trim()) {
         const q = searchQuery.toLowerCase().trim();
         const titleMatch = (titles[id] ?? "").toLowerCase().includes(q);
@@ -226,25 +138,19 @@ export default function Home() {
       }
       return true;
     });
-  }, [taskIds, searchQuery, excludeRecent, history, titles, rangeMin, rangeMax]);
+  }, [searchQuery, excludeRecent, history, titles]);
 
   // Roll animation
   useEffect(() => {
     if (!rolling) return;
     const timer = setInterval(() => {
-      const pool = candidates.length > 0 ? candidates : taskIds;
-      if (pool.length > 0) {
-        setTickerId(pool[Math.floor(Math.random() * pool.length)]);
-      }
+      const pool = candidates.length > 0 ? candidates : ALL_IDS;
+      setTickerId(pool[Math.floor(Math.random() * pool.length)]);
     }, 60);
     return () => clearInterval(timer);
-  }, [rolling, candidates, taskIds]);
+  }, [rolling, candidates]);
 
   const roll = useCallback(() => {
-    if (loadStatus !== "ready") {
-      alert("กำลังโหลดรายชื่อข้อ รอสักครู่ครับ");
-      return;
-    }
     if (candidates.length === 0) {
       alert("ไม่พบข้อที่ตรงกับเงื่อนไข ลองปรับตัวกรองดูครับ");
       return;
@@ -264,7 +170,7 @@ export default function Home() {
       setRolling(false);
       setHistory((prev) => [...picked, ...prev].slice(0, 50));
     }, 900);
-  }, [candidates, mode, setSize, loadStatus]);
+  }, [candidates, mode, setSize]);
 
   const clearHistory = () => {
     if (confirm("ล้างประวัติการสุ่มทั้งหมด?")) {
@@ -272,11 +178,7 @@ export default function Home() {
     }
   };
 
-  const refreshList = () => {
-    if (confirm("ดึงรายชื่อข้อใหม่จากเว็บ programming.in.th? (ใช้เวลา ~1 นาที)")) {
-      loadTaskList(true);
-    }
-  };
+  const titlesLoadedCount = ALL_IDS.filter((id) => titles[id]).length;
 
   return (
     <main className="relative min-h-screen">
@@ -310,57 +212,13 @@ export default function Home() {
             <span className="text-zinc-700">.</span>
           </h1>
           <p className="mt-6 max-w-xl text-base leading-relaxed text-zinc-400 sm:text-lg">
-            สุ่มจากคลังโจทย์จริงบน programming.in.th
-            ฝึกได้ทั้งระดับเริ่มต้นถึงระดับโอลิมปิก
+            สุ่มจากโจทย์ {TOTAL_TASKS} ข้อแรก (#0000–#
+            {String(TOTAL_TASKS - 1).padStart(4, "0")}) ของ programming.in.th
+            <span className="block mt-2 font-mono text-xs text-zinc-600">
+              ชื่อโจทย์โหลดอัตโนมัติ · {titlesLoadedCount}/{TOTAL_TASKS} พร้อมใช้
+            </span>
           </p>
         </header>
-
-        {/* Load status banner */}
-        {loadStatus !== "ready" && (
-          <section className="mb-8 rounded-xl border border-accent/30 bg-accent/5 p-5">
-            {loadStatus === "loading" && (
-              <>
-                <div className="mb-2 flex items-center gap-3">
-                  <div className="h-2 w-2 animate-pulse rounded-full bg-accent" />
-                  <span className="font-mono text-xs uppercase tracking-[0.2em] text-accent">
-                    กำลังดึงรายชื่อข้อจาก programming.in.th
-                  </span>
-                </div>
-                <div className="mb-2 text-sm text-zinc-400">
-                  พบแล้ว {taskIds.length} ข้อ · กำลัง probe ช่วงที่{" "}
-                  {loadProgress.done} / {loadProgress.total}
-                </div>
-                <div className="h-1 w-full overflow-hidden rounded-full bg-ink-line">
-                  <div
-                    className="h-full bg-accent transition-all duration-500"
-                    style={{
-                      width: `${(loadProgress.done / loadProgress.total) * 100}%`,
-                    }}
-                  />
-                </div>
-                <div className="mt-2 font-mono text-[10px] text-zinc-600">
-                  ครั้งแรกใช้เวลานานหน่อย (~30-60 วิ) เก็บไว้ใน localStorage 7 วัน
-                </div>
-              </>
-            )}
-            {loadStatus === "error" && (
-              <>
-                <div className="mb-2 font-mono text-xs uppercase tracking-[0.2em] text-accent-warm">
-                  โหลดรายชื่อไม่สำเร็จ
-                </div>
-                <div className="mb-3 text-sm text-zinc-400">
-                  ไม่สามารถดึงข้อมูลจาก programming.in.th ได้ ลองอีกครั้งหรือเช็คการเชื่อมต่อ
-                </div>
-                <button
-                  onClick={() => loadTaskList(true)}
-                  className="rounded-lg border border-accent bg-accent/10 px-4 py-2 font-mono text-xs uppercase tracking-wider text-accent hover:bg-accent/20"
-                >
-                  ลองใหม่
-                </button>
-              </>
-            )}
-          </section>
-        )}
 
         {/* Stage: ticker + button */}
         <section className="mb-10 rounded-2xl border border-ink-line bg-ink-card/60 p-6 backdrop-blur-sm sm:p-10">
@@ -400,7 +258,7 @@ export default function Home() {
 
             <button
               onClick={roll}
-              disabled={rolling || loadStatus !== "ready"}
+              disabled={rolling}
               className="group relative h-32 w-32 shrink-0 rounded-full border border-accent/40 bg-accent/5 font-mono text-sm uppercase tracking-widest text-accent transition-all hover:border-accent hover:bg-accent/10 hover:glow-accent disabled:cursor-not-allowed disabled:opacity-30 sm:h-40 sm:w-40"
             >
               <span className="absolute inset-0 flex items-center justify-center">
@@ -454,38 +312,23 @@ export default function Home() {
         <section className="mb-8 rounded-xl border border-ink-line bg-ink-card/40 p-5 sm:p-6">
           <div className="mb-5 flex items-center justify-between">
             <h2 className="font-mono text-[10px] uppercase tracking-[0.3em] text-zinc-500">
-              ตัวกรอง · {candidates.length} / {taskIds.length} ข้อ
+              ตัวกรอง · {candidates.length} / {TOTAL_TASKS} ข้อ
             </h2>
-            <div className="flex gap-3">
-              <button
-                onClick={refreshList}
-                className="font-mono text-[10px] uppercase tracking-widest text-zinc-500 transition hover:text-accent"
-                title="ดึงรายชื่อใหม่จาก programming.in.th"
-              >
-                ↻ รีเฟรช list
-              </button>
-              <button
-                onClick={() => {
-                  setSearchQuery("");
-                  setRangeMin("");
-                  setRangeMax("");
-                  setExcludeRecent(true);
-                }}
-                className="font-mono text-[10px] uppercase tracking-widest text-zinc-500 transition hover:text-accent"
-              >
-                ↺ รีเซ็ต
-              </button>
-            </div>
+            <button
+              onClick={() => {
+                setSearchQuery("");
+                setExcludeRecent(true);
+              }}
+              className="font-mono text-[10px] uppercase tracking-widest text-zinc-500 transition hover:text-accent"
+            >
+              ↺ รีเซ็ต
+            </button>
           </div>
 
           <div className="space-y-5">
-            {/* Search */}
             <div>
               <div className="mb-2 text-xs text-zinc-500">
                 ค้นหาด้วยชื่อโจทย์หรือรหัส
-                <span className="ml-2 text-zinc-700">
-                  (ค้นชื่อได้เฉพาะข้อที่โหลดชื่อแล้ว)
-                </span>
               </div>
               <input
                 type="text"
@@ -494,32 +337,6 @@ export default function Home() {
                 placeholder="เช่น Grading, Min Max, 0042..."
                 className="w-full rounded-lg border border-ink-line bg-ink-deep px-4 py-2.5 text-sm text-zinc-200 placeholder:text-zinc-600 focus:border-accent/60 focus:outline-none"
               />
-            </div>
-
-            {/* Range filter (optional) */}
-            <div>
-              <div className="mb-2 text-xs text-zinc-500">
-                จำกัดช่วงรหัสข้อ (เว้นว่าง = ทั้งหมด)
-              </div>
-              <div className="flex items-center gap-3">
-                <input
-                  type="text"
-                  inputMode="numeric"
-                  value={rangeMin}
-                  onChange={(e) => setRangeMin(e.target.value.replace(/\D/g, ""))}
-                  placeholder="ตั้งแต่"
-                  className="w-28 rounded-lg border border-ink-line bg-ink-deep px-3 py-2 font-mono text-sm text-zinc-200 placeholder:text-zinc-600 focus:border-accent/60 focus:outline-none"
-                />
-                <span className="text-zinc-600">→</span>
-                <input
-                  type="text"
-                  inputMode="numeric"
-                  value={rangeMax}
-                  onChange={(e) => setRangeMax(e.target.value.replace(/\D/g, ""))}
-                  placeholder="ถึง"
-                  className="w-28 rounded-lg border border-ink-line bg-ink-deep px-3 py-2 font-mono text-sm text-zinc-200 placeholder:text-zinc-600 focus:border-accent/60 focus:outline-none"
-                />
-              </div>
             </div>
 
             <div className="pt-1">
@@ -597,7 +414,8 @@ export default function Home() {
         <footer className="mt-20 border-t border-ink-line pt-8 font-mono text-[11px] text-zinc-600">
           <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
             <div>
-              <span className="text-zinc-500">PROGRAMMING.IN.TH ROULETTE</span> · ดึงรายชื่อจริงจากเว็บ realtime
+              <span className="text-zinc-500">PROGRAMMING.IN.TH ROULETTE</span> ·
+              สุ่มจาก 50 ข้อแรก
             </div>
             <div className="flex flex-wrap gap-4">
               <a
